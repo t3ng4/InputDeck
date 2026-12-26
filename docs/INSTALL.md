@@ -134,9 +134,9 @@ inputdeck
 2. **Add mapping…**, press **Record…**, press the button on the device, choose the output.
 3. Leave *Apply the preset right after saving* ticked. The banner shows what is active.
 
-If something goes wrong: <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd> stops the built-in
-engine instantly. **Options → Reset to defaults** (or `inputdeck --reset`) does a full clean-up without
-touching your presets.
+If something goes wrong: **Options → Reset to defaults** (or `inputdeck --reset`) does a full clean-up without
+touching your presets. <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd> stops the built-in engine instantly,
+but only when typed on a keyboard it is remapping.
 
 ## 5. Autostart
 
@@ -166,7 +166,7 @@ First step, always: `inputdeck --check` and **Logs → Engine log** / **Logs →
 | Built-in engine: "permission to create virtual devices (/dev/uinput)" fails | Run `./install.sh --setup-access`, log out and in. |
 | A mapping does nothing with the built-in engine | It may have been skipped: apply it with the **Apply preset** button (a dialog lists skipped mappings) or open **Logs → Engine log**. Axis mappings and macro functions like `if_single` are not supported by the built-in engine. |
 | Mapping stopped working after a kernel / firmware update | **Options → Repair stale device IDs for this device…** |
-| Keys feel stuck or the keyboard is unresponsive | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd>; then **Options → Reset to defaults** or `inputdeck --reset`. |
+| Keys feel stuck or the keyboard is unresponsive | On a remapped keyboard: <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd>. Otherwise **Options → Reset to defaults**, or `inputdeck --reset` in a terminal. |
 | `--check` complains about the "1.x preset folder" | Your input-remapper is version 1.x, which uses another preset format. Upgrade to 2.x, or use the built-in engine. |
 | `qt.qpa.plugin: Could not load the Qt platform plugin "xcb"` | Install the missing system library (Debian/Ubuntu: `libxcb-cursor0`), or try `QT_QPA_PLATFORM=wayland inputdeck` / `QT_QPA_PLATFORM=xcb inputdeck`. |
 | `kf.iconthemes: Icon theme "oxygen" not found` on KDE | Harmless, printed by the desktop's Qt theme plugin. |

@@ -41,7 +41,7 @@ class GuiSmoke(unittest.TestCase):
         self.tab.devices.setCurrentItem(item)
 
     def test_device_list_and_preset_selection(self):
-        names = [i.data(gui.ROLE) for i in self.tab.devices.rows]
+        names = [i.data(gui.ROLE) for i in self.tab.devices.rows if i.data(gui.ROLE)]
         self.assertEqual(names, ["Test Keyboard", "Test Mouse", "WH-1000XM3 (AVRCP)"])
         self.select_mouse()
         self.assertEqual(self.tab.preset.currentText(), "Default")
@@ -58,7 +58,7 @@ class GuiSmoke(unittest.TestCase):
             node = DEVICES["/dev/input/event2"]["instance"]
             node.push(Ev(275, 1), Ev(275, 0))
             self.assertTrue(wait_for(lambda: dlg.inputs))
-            self.assertEqual(dlg.input_label.text(), "BTN_SIDE")
+            self.assertEqual(dlg.input_label.text(), "Side button")
             dlg.output.setPlainText("KEY_F5")
             dlg.loop.setCurrentIndex(0)
             dlg._ok()
@@ -155,6 +155,31 @@ class GuiSmoke(unittest.TestCase):
         self.assertEqual(saved[0]["output_symbol"], "hold(key(BTN_RIGHT).wait(50))")
         self.assertEqual(saved[0]["macro_key_sleep_ms"], 25)
         self.assertEqual(saved[0]["input_combination"][0]["origin_hash"], "abc")
+
+    def test_editing_a_broken_loop_repairs_it_and_bad_output_is_questioned(self):
+        from inputdeck import engine
+        self.select_mouse()
+        store = core.PresetStore(self.paths)
+        store.save("Test Mouse", "Default", [{
+            "input_combination": [{"type": 1, "code": 276}], "target_uinput": "keyboard",
+            "output_symbol": "toggle(KEY_C.wait(3500))"}])
+        self.tab._preset_changed()
+        self.tab.table.selectRow(0)
+        self.state.control.check_output = engine.BuiltinControl.check_output
+        QMessageBox.answer = qt_stub._Enum("QMessageBox.StandardButton.No")
+
+        def edit(dlg):
+            dlg.output.setPlainText("key(KEY_NOPE)")
+            dlg._ok()
+            self.assertFalse(dlg.__dict__.get("_accepted"))
+            self.assertTrue(any("KEY_NOPE" in t for _k, t in QMessageBox.log))
+            dlg.output.setPlainText("KEY_C")
+            dlg._ok()
+            return dlg._accepted
+
+        QDialog.on_exec = edit
+        self.tab.edit_mapping()
+        self.assertEqual(store.load("Test Mouse", "Default")[0]["output_symbol"], "toggle(key(KEY_C).wait(3500))")
 
     def test_left_click_guard_prompts(self):
         self.select_mouse()
@@ -427,6 +452,36 @@ class GuiSmoke(unittest.TestCase):
         self.tab._device_changed()
         self.assertEqual(self.tab.preset.currentText(), "Valk")
 
+    def test_device_without_presets_points_to_the_remapped_one(self):
+        item = next(i for i in self.tab.devices.rows if i.data(gui.ROLE) == "Test Keyboard")
+        self.tab.devices.setCurrentItem(item)
+        self.assertEqual(self.tab.preset.count(), 0)
+        self.assertIn("no presets yet", self.tab.active_label.text())
+        self.assertFalse(self.tab.show_active.__dict__["_visible"])
+        core.PresetStore(self.paths).create("Test Mouse", "Valk")
+        self.state.control.running["Test Mouse"] = "Valk"
+        self.tab.refresh_active()
+        self.assertIn("<b>Valk</b> is active on <b>Test Mouse</b>", self.tab.active_label.text())
+        self.assertTrue(self.tab.show_active.__dict__["_visible"])
+        self.tab.refresh_devices()
+        self.assertEqual(self.tab.device(), "Test Keyboard")
+        self.tab._show_active_clicked()
+        self.assertEqual((self.tab.device(), self.tab.preset.currentText()), ("Test Mouse", "Valk"))
+
+    def test_startup_skips_a_remembered_device_without_presets(self):
+        self.state.settings["last_device"] = "Test Keyboard"
+        win = gui.MainWindow(self.state)
+        self.assertEqual(win.mappings_tab.device(), "Test Mouse")
+
+    def test_device_to_open(self):
+        def pick(remembered, connected, running, *with_presets):
+            return core.device_to_open(remembered, connected, running, lambda n: n in with_presets)
+        self.assertEqual(pick("A", ["A", "B"], {"B": "x"}, "A", "B"), "A")
+        self.assertEqual(pick("A", ["A", "B", "C"], {"C": "x"}, "B", "C"), "C")
+        self.assertEqual(pick("A", ["A", "B", "C"], {}, "B", "C"), "B")
+        self.assertEqual(pick("A", ["A"], {}, "Unplugged"), "A")
+        self.assertEqual(pick("", [], {}), "")
+
     def test_builtin_backend_says_nothing_is_active_instead_of_unknown(self):
         from inputdeck import engine
         self.state.control = engine.BuiltinControl(self.paths, self.tmp / "none.sock")
@@ -460,6 +515,129 @@ class GuiSmoke(unittest.TestCase):
         self.state._log_line("second")
         dlg._tick()
         self.assertIn("second", dlg.view.toPlainText())
+
+    def damage_preset(self, content=b'[{"input_combination": [{"ty'):
+        path = self.state.store.file("Test Mouse", "Default")
+        path.write_bytes(content)
+        self.select_mouse()
+        self.tab._preset_changed()
+        return path
+
+    def test_damaged_preset_blocks_editing_and_applying(self):
+        path = self.damage_preset()
+        before = path.read_bytes()
+        self.assertIn("can't be read", self.tab.active_label.text())
+        self.assertTrue(self.tab.restore.isVisible())
+        self.state.library.save("macro", "key(KEY_A)")
+        QDialog.on_exec = lambda dlg: self.fail("no dialog may open for a damaged preset")
+        self.cmds.clear()
+        for action in (self.tab.add_mapping, lambda: self.tab.add_with_macro("macro"), self.tab.apply_preset,
+                       self.tab.duplicate_preset, self.tab._save):
+            QMessageBox.log.clear()
+            action()
+            self.assertEqual(QMessageBox.log[-1][0], "warning")
+        self.assertEqual(self.cmds, [])
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.state.store.presets("Test Mouse"), ["Default"])
+
+    def test_restore_backup_asks_keeps_the_damaged_file_and_does_not_apply(self):
+        good = [core.make_mapping([(1, 275, None)], "KEY_F", "keyboard")]
+        self.state.store.save("Test Mouse", "Default", good)
+        self.state.store.save("Test Mouse", "Default", good + good)
+        path = self.damage_preset()
+        damaged = path.read_bytes()
+        self.cmds.clear()
+        QMessageBox.answer = QMessageBox.StandardButton.No
+        try:
+            self.tab.restore.clicked.emit()
+        finally:
+            QMessageBox.answer = QMessageBox.StandardButton.Yes
+        self.assertEqual(path.read_bytes(), damaged)
+        self.tab.restore.clicked.emit()
+        self.assertEqual(self.state.store.load("Test Mouse", "Default"), good)
+        self.assertEqual(self.tab.mappings, good)
+        self.assertFalse(self.tab.restore.isVisible())
+        backups = (self.paths.backups_dir / "Test Mouse").iterdir()
+        self.assertIn(damaged, [p.read_bytes() for p in backups])
+        self.assertEqual(self.cmds, [])
+
+    def test_restore_without_a_backup_says_so(self):
+        path = self.damage_preset()
+        before = path.read_bytes()
+        QMessageBox.log.clear()
+        self.tab.restore_backup()
+        self.assertIn("no usable backup", QMessageBox.log[-1][1])
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_damaged_library_is_reported_and_kept(self):
+        self.select_mouse()
+        path = self.state.library.path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{broken")
+        self.tab.mappings = [core.make_mapping([(1, 275, None)], "KEY_F", "keyboard")]
+        QMessageBox.log.clear()
+        self.tab.save_output_to_library(0)
+        self.assertEqual([kind for kind, _t in QMessageBox.log], ["warning"])
+        self.assertIn("macro library can't be read", QMessageBox.log[0][1])
+        self.assertEqual(path.read_text(), "{broken")
+        self.assertIn("can't be read", self.state.no_macros_text())
+        self.assertIn("can't be read", gui.LibraryDialog(self.state).preview.toPlainText())
+
+    def test_damaged_rules_file_starts_and_is_kept(self):
+        self.state.switcher.stop()
+        content = "game|Mäuse|Default\n".encode("latin-1")
+        self.paths.rules_file.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.rules_file.write_bytes(content)
+        self.state = gui.State(self.paths, self.paths.rules_file, self.state.control)
+        win = gui.MainWindow(self.state)
+        QMessageBox.log.clear()
+        win.auto_tab.replace_rules([core.Rule("game", "Test Mouse", "Default")])
+        self.assertIn("UTF-8", QMessageBox.log[-1][1])
+        self.assertEqual(self.state.rules, [])
+        self.assertEqual(self.paths.rules_file.read_bytes(), content)
+
+    def test_banner_and_status_say_when_a_preset_is_waiting(self):
+        self.select_mouse()
+        self.state.control.waiting = {"Test Mouse"}
+        self.state.control.running["Test Mouse"] = "Default"
+        self.tab.refresh_active()
+        self.assertIn("starts as soon as", self.tab.active_label.text())
+
+    def test_keycap_cells_keep_the_exact_key_text(self):
+        self.select_mouse()
+        self.tab.mappings = [core.make_mapping([(1, 29, None), (1, 274, None)], "key(KEY_A)", "keyboard")]
+        self.tab._fill_table()
+        self.assertEqual(self.tab.table.item(0, 0).text(), "KEY_LEFTCTRL + BTN_MIDDLE")
+        self.assertEqual(self.tab.table.item(0, 1).text(), "key(KEY_A)")
+
+    def sections(self):
+        out: dict = {}
+        for item in self.tab.devices.rows:
+            name = item.data(gui.ROLE)
+            if name:
+                out[list(out)[-1]].append(name)
+            else:
+                out[item.text()] = []
+        return out
+
+    def test_devices_are_split_by_whether_they_have_mappings(self):
+        self.assertEqual(list(self.sections()), ["Available devices"])
+        self.select_mouse()
+        self.tab.mappings = [core.make_mapping([(1, 275, None)], "KEY_F", "keyboard")]
+        self.assertTrue(self.tab._save())
+        self.assertEqual(self.sections(), {"With mappings": ["Test Mouse"],
+                                           "Available devices": ["Test Keyboard", "WH-1000XM3 (AVRCP)"]})
+        self.assertEqual(self.tab.device(), "Test Mouse")
+        self.tab.mappings = []
+        self.tab._save()
+        self.assertEqual(list(self.sections()), ["Available devices"])
+
+    def test_damaged_settings_are_reported_once(self):
+        self.state.settings_problem = "it is not valid JSON"
+        QMessageBox.log.clear()
+        self.win._startup_check()
+        self.win._startup_check()
+        self.assertEqual(sum("settings file is damaged" in text for _k, text in QMessageBox.log), 1)
 
     def test_create_and_delete_preset(self):
         self.select_mouse()

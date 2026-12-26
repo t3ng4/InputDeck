@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- 16 to 24 px: the key alone, larger and with heavier arrows so it survives the size -->
+  <rect x="0" y="0" width="512" height="512" rx="112" fill="#2b3035"/>
+  <rect x="40" y="48" width="432" height="424" rx="88" fill="#c67a00"/>
+  <rect x="64" y="56" width="384" height="360" rx="72" fill="#ffc927"/>
+  <g fill="none" stroke="#1f2327" stroke-width="56" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M140 176 H360 M308 124 L360 176 L308 228"/>
+    <path d="M372 312 H152 M204 260 L152 312 L204 364"/>
+  </g>
+</svg>

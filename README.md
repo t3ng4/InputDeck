@@ -48,8 +48,8 @@
   * **Built-in engine** *(experimental)*: no input-remapper needed. Reads and writes the same preset files.
 * **Safe by design.** Warns before a preset can swallow your left click, backs up every preset before
   writing it, moves deleted presets to a trash folder, can stop everything with one chord
-  (<kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd>) and has a *Reset to defaults* that never
-  touches your presets.
+  (<kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd>, typed on a keyboard the built-in engine is remapping) and has a
+  *Reset to defaults* that never touches your presets.
 
 Works on Wayland and X11 (it talks to the kernel, not the display server).
 
@@ -91,8 +91,9 @@ A task-by-task tour: **[docs/USAGE.md](docs/USAGE.md)**.
 
 The built-in engine does not sync keyboard LEDs (Caps Lock light) back to the real keyboard.
 Switch any time under **Options → Remapping engine**. "Automatic" uses input-remapper when it is installed.
-If the built-in engine ever misbehaves: <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd>, or
-**Options → Reset to defaults**, or `inputdeck --reset`.
+If the built-in engine ever misbehaves: **Options → Reset to defaults**, or `inputdeck --reset`. On a keyboard it
+is remapping, <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd> stops it at once. The engine does not listen to
+devices it isn't remapping, so the chord does nothing on those.
 
 ## Command line
 
@@ -116,7 +117,8 @@ If the built-in engine ever misbehaves: <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shif
 ## Contributing
 
 Bug reports and pull requests are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md). The test suite
-(`python3 -m unittest discover -s tests`) needs no hardware, display or extra packages.
+(`python3 -m unittest discover -s tests`) needs no hardware, display or extra packages; where PyQt6 is
+installed it also builds the real window offscreen.
 
 ## License
 

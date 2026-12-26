@@ -66,6 +66,9 @@ class FakeDevice:
         items, self.queue = self.queue, []
         return iter(items)
 
+    def active_keys(self):
+        return list(DEVICES[self.path].get("held", []))
+
     def grab(self):
         if DEVICES[self.path].get("busy"):
             raise OSError(16, "Device or resource busy")

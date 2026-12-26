@@ -59,6 +59,17 @@ class MacroTests(unittest.TestCase):
         self.assertEqual(core.unwrap_loop("toggle(key(a))"), ("toggle", "key(a)", 0))
         self.assertEqual(core.unwrap_loop("key(a).key(b)"), ("", "key(a).key(b)", 0))
 
+    def test_loop_around_a_plain_key_or_hotkey(self):
+        self.assertEqual(core.wrap_loop("KEY_C", "toggle", 3500), "toggle(key(KEY_C).wait(3500))")
+        self.assertEqual(core.wrap_loop("KEY_C", "hold"), "hold(key(KEY_C))")
+        ctrl_c = "key_down(KEY_LEFTCTRL).key(KEY_C).key_up(KEY_LEFTCTRL)"
+        self.assertEqual(core.wrap_loop("hold_keys(KEY_LEFTCTRL, KEY_C)", "hold", 50), f"hold({ctrl_c}.wait(50))")
+        self.assertEqual(core.wrap_loop("KEY_LEFTCTRL + KEY_C", "toggle"), f"toggle({ctrl_c})")
+        self.assertEqual(core.wrap_loop("KEY_C", ""), "KEY_C")
+        self.assertEqual(core.wrap_loop("disable", "hold", 50), "disable")
+        mode, inner, delay = core.unwrap_loop("toggle(KEY_C.wait(3500))")
+        self.assertEqual(core.wrap_loop(inner, mode, delay), "toggle(key(KEY_C).wait(3500))")
+
     def test_keys_to_output(self):
         self.assertEqual(core.keys_to_output(["KEY_A"]), "KEY_A")
         self.assertEqual(core.keys_to_output(["KEY_LEFTCTRL", "KEY_C"]), "hold_keys(KEY_LEFTCTRL, KEY_C)")
@@ -116,6 +127,49 @@ class PresetStoreTests(unittest.TestCase):
         self.store.delete("Mouse X", "Game")
         self.assertEqual(self.store.presets("Mouse X"), ["Default"])
         self.assertTrue(list((self.paths.trash_dir / "Mouse X").glob("Game.json.*")))
+
+    def damage(self, content: bytes) -> Path:
+        path = self.store.file("Mouse X", "Default")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        return path
+
+    def test_every_kind_of_damaged_preset_is_a_preset_error(self):
+        for content in (b'[{"input_combination": [{"ty', b'[{"name": "\xff"}]', b'{"a": 1}', b"[1, 2]",
+                        b'[{"input_combination": 5}]', b'[{"input_combination": [30]}]'):
+            with self.subTest(content=content):
+                self.damage(content)
+                with self.assertRaises(core.PresetError):
+                    self.store.load("Mouse X", "Default")
+        self.damage(b"")
+        self.assertEqual(self.store.load("Mouse X", "Default"), [])
+        with self.assertRaisesRegex(core.PresetError, "no such preset"):
+            self.store.load("Mouse X", "Nope")
+
+    def test_unreadable_preset_is_a_preset_error(self):
+        self.store.file("Mouse X", "Default").mkdir(parents=True)
+        with self.assertRaisesRegex(core.PresetError, "can't be read"):
+            self.store.load("Mouse X", "Default")
+
+    def test_newest_backup_skips_damaged_and_empty_ones(self):
+        self.assertIsNone(self.store.newest_backup("Mouse X", "Default"))
+        folder = self.paths.backups_dir / "Mouse X"
+        folder.mkdir(parents=True)
+        m = [core.make_mapping([(1, 275, None)], "KEY_F", "keyboard")]
+        for name, content in (("Default.json.20260101-000000", "[]"),
+                              ("Default.json.20260102-000000", json.dumps(m)),
+                              ("Default.json.20260103-000000", "[{"),
+                              ("Default.json.20260104-000000", ""),
+                              ("Default2.json.20260105-000000", json.dumps(m + m))):
+            (folder / name).write_text(content)
+        path, mappings = self.store.newest_backup("Mouse X", "Default")
+        self.assertEqual((path.name, mappings), ("Default.json.20260102-000000", m))
+
+    def test_backups_made_in_the_same_second_are_all_kept(self):
+        for output in ("KEY_A", "KEY_B", "KEY_C"):
+            self.store.save("Mouse X", "Default", [core.make_mapping([(1, 275, None)], output, "keyboard")])
+        backups = sorted((self.paths.backups_dir / "Mouse X").iterdir())
+        self.assertEqual([json.loads(p.read_text())[0]["output_symbol"] for p in backups], ["KEY_A", "KEY_B"])
 
     def test_duplicate_and_bad_files(self):
         self.store.create("K", "A")
@@ -238,6 +292,132 @@ class SwitcherWarningTests(unittest.TestCase):
         self.assertIn("1 mapping(s) skipped", logs[0])
 
 
+class SwitcherWaitingTests(unittest.TestCase):
+    def test_log_says_when_a_switch_is_still_waiting(self):
+        class Control:
+            waiting, running = {"Mouse"}, {}
+
+            def start(self, device, preset):
+                return 0, ""
+
+        class Store:
+            def exists(self, device, preset):
+                return True
+
+        logs: list = []
+        core.Switcher(Control(), Store(), lambda: [core.Rule("DEFAULT", "Mouse", "Game")],
+                      scan=lambda: [], log=logs.append).tick()
+        self.assertIn("once all keys", logs[0])
+
+
+class KeyCapTests(unittest.TestCase):
+    def test_labels(self):
+        for name, label in (("KEY_LEFTCTRL", "Left Ctrl"), ("BTN_SIDE", "Side button"), ("KEY_F5", "F5"),
+                            ("KEY_A", "A"), ("KEY_ENTER", "Enter"), ("KEY_VOLUMEUP", "Volumeup")):
+            self.assertEqual(core.key_label(name), label)
+
+    def test_only_plain_keys_become_caps(self):
+        self.assertEqual(core.cap_names("KEY_A"), ["KEY_A"])
+        self.assertEqual(core.cap_names("KEY_LEFTCTRL + BTN_MIDDLE"), ["KEY_LEFTCTRL", "BTN_MIDDLE"])
+        self.assertEqual(core.cap_names("hold_keys(KEY_LEFTCTRL, KEY_C)"), ["KEY_LEFTCTRL", "KEY_C"])
+        for other in ("key(KEY_A)", "toggle(key(BTN_LEFT).wait(50))", "disable", "a", "(none)", "(empty)",
+                      "axis 2:8", "analog 2:0", ""):
+            self.assertIsNone(core.cap_names(other), other)
+
+
+class HasMappingsTests(unittest.TestCase):
+    def test_empty_presets_do_not_count_but_damaged_ones_do(self):
+        tmp = Path(tempfile.mkdtemp())
+        store = core.PresetStore(core.Paths(tmp / "ir", tmp / "cfg", tmp / "data"))
+        self.assertFalse(store.has_mappings("Mouse"))
+        store.create("Mouse", "Default")
+        self.assertFalse(store.has_mappings("Mouse"))
+        store.save("Mouse", "Game", [core.make_mapping([(1, 275, None)], "KEY_F", "keyboard")])
+        self.assertTrue(store.has_mappings("Mouse"))
+        store.file("Mouse", "Game").write_text("[{")
+        self.assertTrue(store.has_mappings("Mouse"))
+
+
+class SettingsFileTests(unittest.TestCase):
+    def setUp(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.paths = core.Paths(tmp / "ir", tmp / "cfg", tmp / "data")
+        self.paths.config_dir.mkdir(parents=True)
+
+    def kept(self):
+        return [p.read_bytes() for p in self.paths.config_dir.glob("settings.json.damaged-*")]
+
+    def test_damaged_file_is_copied_before_it_is_written(self):
+        for content in (b'{"lights": {"a', b"[1]", b'{"interval": "fast"}', b"\xff"):
+            with self.subTest(content=content):
+                for old in self.paths.config_dir.iterdir():
+                    old.unlink()
+                self.paths.settings_file.write_bytes(content)
+                settings = core.load_settings(self.paths)
+                self.assertEqual(settings["interval"], 3.0)
+                self.assertTrue(core.settings_problem(self.paths))
+                core.save_settings(self.paths, settings)
+                self.assertEqual(self.kept(), [content])
+                self.assertEqual(core.settings_problem(self.paths), "")
+
+    def test_good_values_survive_next_to_a_bad_one(self):
+        self.paths.settings_file.write_text('{"interval": 0, "notify": "yes", "lights": {"a": 1}, "new": 5}')
+        settings = core.load_settings(self.paths)
+        self.assertEqual((settings["interval"], settings["notify"], settings["lights"], settings["new"]),
+                         (1.0, False, {"a": 1}, 5))
+
+    def test_missing_and_healthy_files_are_not_problems(self):
+        self.assertEqual(core.settings_problem(self.paths), "")
+        core.save_settings(self.paths, dict(core.DEFAULT_SETTINGS))
+        core.save_settings(self.paths, dict(core.DEFAULT_SETTINGS))
+        self.assertEqual(self.kept(), [])
+
+
+class RulesFileTests(unittest.TestCase):
+    def test_missing_is_empty_but_unreadable_is_an_error(self):
+        path = Path(tempfile.mkdtemp()) / "rules.txt"
+        self.assertEqual(core.load_rules(path), [])
+        path.write_bytes("game|Mäuse|Default\n".encode("latin-1"))
+        with self.assertRaisesRegex(core.RulesError, "UTF-8"):
+            core.load_rules(path)
+        path.unlink()
+        path.mkdir()
+        with self.assertRaisesRegex(core.RulesError, "can't be read"):
+            core.load_rules(path)
+
+    def test_daemon_keeps_its_rules_when_the_file_gets_damaged(self):
+        import contextlib
+        import io
+        import os
+        import unittest.mock as m
+        from inputdeck import __main__ as cli
+        tmp = Path(tempfile.mkdtemp())
+        paths = core.Paths(tmp / "ir", tmp / "cfg", tmp / "data")
+        path = tmp / "rules.txt"
+        path.write_text("game|Mouse X|Game\n")
+        seen = []
+
+        class FakeSwitcher:
+            def __init__(self, control, store, get_rules, **_kw):
+                self.get_rules = get_rules
+
+            def start(self):
+                seen.append(self.get_rules())
+                path.write_bytes(b"game|\xff|Game\n")
+                os.utime(path, (1, 1))
+                seen.extend([self.get_rules(), self.get_rules()])
+
+            def stop(self):
+                pass
+
+        out = io.StringIO()
+        with m.patch.object(cli.core, "Switcher", FakeSwitcher), m.patch.object(cli.signal, "signal"), \
+                m.patch.object(cli.threading, "Event"), contextlib.redirect_stdout(out):
+            self.assertEqual(cli.run_daemon(paths, path), 0)
+        self.assertEqual([[r.preset for r in rules] for rules in seen], [["Game"]] * 3)
+        self.assertEqual(out.getvalue().count("[error]"), 1)
+
+
 class LibraryTests(unittest.TestCase):
     def setUp(self):
         tmp = Path(tempfile.mkdtemp())
@@ -260,10 +440,25 @@ class LibraryTests(unittest.TestCase):
         with self.assertRaises(core.LibraryError):
             self.lib.save("", "key(a)")
 
-    def test_survives_garbage_file(self):
+    def test_a_damaged_library_is_never_written_over(self):
         self.lib.path.parent.mkdir(parents=True, exist_ok=True)
-        self.lib.path.write_text("not json")
-        self.assertEqual(self.lib.all(), [])
+        good = {"name": "a", "output": "key(a)"}
+        for content in (b"not json", b"[]", b'{"macros": 5}', b'{"macros": [{"name": "\xff"}]}',
+                        json.dumps({"macros": [good, {"name": "no output"}]}).encode()):
+            with self.subTest(content=content):
+                self.lib.path.write_bytes(content)
+                self.assertEqual(self.lib.all(), [good] if b"no output" in content else [])
+                self.assertIn(str(self.lib.path), self.lib.problem())
+                for change in (lambda: self.lib.save("x", "key(a)"),
+                               lambda: self.lib.save("x", "key(a)", overwrite=True),
+                               lambda: self.lib.rename("a", "b"), lambda: self.lib.delete("a")):
+                    with self.assertRaises(core.LibraryError) as caught:
+                        change()
+                    self.assertNotIsInstance(caught.exception, core.MacroExists)
+                self.assertEqual(self.lib.path.read_bytes(), content)
+
+    def test_missing_library_is_simply_empty(self):
+        self.assertEqual(self.lib.problem(), "")
         self.lib.save("x", "key(a)")
         self.assertEqual(self.lib.names(), ["x"])
 

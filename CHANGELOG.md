@@ -3,6 +3,56 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+## [0.5.2] - 2026-12-27
+
+A fix release with a new look. Update if you use 0.5.1: it could save over a damaged file and leave keys stuck.
+
+### Changed (appearance)
+- The mapping window shows readable key names too.
+- The device list has two sections, *With mappings* and *Available devices*, and long names wrap.
+- New application icon: a key on a second one with swap arrows, with a simpler drawing for the small sizes.
+- New look that follows the desktop's light or dark colours: underlined tabs, roomier lists and tables, a status
+  strip, and one highlighted main action per tab. Keys, buttons and hotkeys are shown as keycaps with readable
+  names (hover for the exact code). Macros are shown as written.
+
+### Added
+- **Restore backup…** for a preset that can't be read: brings back the newest readable backup after asking.
+  The damaged file is copied to the backups first, and nothing is applied.
+
+### Changed
+- Documentation: the emergency chord only works from a keyboard that the built-in engine is remapping.
+
+### Fixed (built-in engine)
+- Applying or auto-switching a preset while a key or button was held could leave it stuck. The engine now
+  waits until the device's keys are released, and keeps the previous preset active until then.
+- A preset that couldn't be loaded stopped the one that was running.
+
+### Tests
+- CI also builds the real window with PyQt6, without showing it.
+
+### Fixed (data safety)
+- A damaged `settings.json` was silently replaced by the defaults, losing saved lighting, and some kinds of damage
+  stopped InputDeck from starting. It is now reported, and the old file is kept as `settings.json.damaged-…`.
+- A preset that couldn't be read was shown as empty, and adding a mapping then saved over it. It is now locked
+  for editing and applying.
+- A damaged macro library was treated as empty, so saving one macro erased all the others.
+- A rules file that wasn't UTF-8, a preset that wasn't UTF-8 and a preset with broken entries made InputDeck
+  fail with a traceback. An unreadable rules file looked like "no rules". All are now reported.
+- Two saves or deletions of a preset within the same second kept only one copy in the backups or trash.
+
+### Fixed
+- Mappings tab: a device without presets showed an empty preset box and only "No preset is active", which
+  looked broken while another device was being remapped. The tab now says the device has no presets yet, names
+  the device that has the active preset, and *Show active preset* jumps to it.
+- A loop (*repeat while held* or *toggle*) around a plain key was saved as `toggle(KEY_C.wait(3500))`, which the
+  built-in engine rejects with "expected ')'". It is now saved as `toggle(key(KEY_C).wait(3500))`. To repair an
+  existing mapping, open it with *Edit…* and press OK.
+- A recorded hotkey in a loop was held down once instead of being repeated.
+- The mapping window asks before saving an output that the built-in engine would skip.
+- InputDeck no longer opens on a remembered device that has no presets when a connected one has some.
+
 ## [0.5.1] - 2026-11-15
 
 ### Fixed

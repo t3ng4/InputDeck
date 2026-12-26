@@ -20,6 +20,7 @@ python3 -m inputdeck                         # run from the checkout (needs PyQt
 | `inputdeck/engine.py` | the built-in remapping engine and its client |
 | `inputdeck/recorder.py` | device discovery (grouped like input-remapper) and key/macro recording |
 | `inputdeck/gui.py` | the PyQt6 interface |
+| `inputdeck/theme.py` | the style sheet (system colours only) and the keycap table cells |
 | `inputdeck/recovery.py` | "reset to defaults" (also `inputdeck --reset`) |
 | `tests/` | unit and flow tests against fake devices (`qt_stub.py`, `test_recorder.py` hold the fakes) |
 

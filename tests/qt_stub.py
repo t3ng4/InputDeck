@@ -96,6 +96,9 @@ class QWidget(_Obj):
     def setVisible(self, v):
         self.__dict__["_visible"] = v
 
+    def isVisible(self):
+        return self.__dict__.get("_visible", True)
+
     def setWindowTitle(self, t):
         self.__dict__["_title"] = t
 
@@ -425,7 +428,7 @@ def install():
                     QMessageBox=QMessageBox, QPlainTextEdit=QPlainTextEdit, QSpinBox=QSpinBox,
                     QSystemTrayIcon=QSystemTrayIcon, QTableWidget=QTableWidget,
                     QTableWidgetItem=QTableWidgetItem, QApplication=QApplication, QWidget=QWidget, QColorDialog=QColorDialog)
-    for n in ("QAbstractItemView", "QDialogButtonBox", "QHBoxLayout", "QHeaderView", "QMenu", "QPushButton",
+    for n in ("QAbstractItemView", "QStyledItemDelegate", "QDialogButtonBox", "QHBoxLayout", "QHeaderView", "QMenu", "QPushButton",
               "QSplitter", "QTabWidget", "QToolButton", "QVBoxLayout"):
         setattr(widgets, n, type(n, (QWidget,), {}))
     for n, v in behaving.items():

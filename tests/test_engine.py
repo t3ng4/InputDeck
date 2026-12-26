@@ -319,6 +319,78 @@ class EngineTests(unittest.TestCase):
         self.assertFalse(DEVICES["/dev/input/event2"]["instance"].grabbed)
         self.assertTrue(any("panic" in m for m in self.logs))
 
+    def hold(self, *codes):
+        DEVICES["/dev/input/event2"]["held"] = list(codes)
+
+    def test_waits_for_release_before_grabbing(self):
+        self.hold(BTN_LEFT)
+        res = self.engine.start_device("Test Mouse", self.preset("Test Mouse"))
+        self.assertTrue(res["ok"] and res["waiting"])
+        self.engine.pump(0)
+        self.assertFalse(DEVICES["/dev/input/event2"]["instance"].grabbed)
+        status = self.engine.handle_command({"cmd": "status"})
+        self.assertEqual((list(status["running"]), list(status["waiting"])), ([], ["Test Mouse"]))
+        self.hold()
+        self.engine.pump(0)
+        self.assertTrue(DEVICES["/dev/input/event2"]["instance"].grabbed)
+        self.assertEqual(self.engine.waiting, {})
+
+    def test_old_preset_stays_active_while_the_new_one_waits(self):
+        self.engine.start_device("Test Mouse", self.preset("Test Mouse"))
+        old = self.engine.injectors["Test Mouse"]
+        self.hold(BTN_LEFT)
+        self.engine.start_device("Test Mouse", self.preset("Test Mouse"))
+        self.engine.pump(0)
+        self.assertIs(self.engine.injectors["Test Mouse"], old)
+        self.hold()
+        self.engine.pump(0)
+        self.assertIsNot(self.engine.injectors["Test Mouse"], old)
+
+    def test_stopping_cancels_a_waiting_preset(self):
+        for command in ({"cmd": "stop", "device": "Test Mouse"}, {"cmd": "stop-all"}):
+            with self.subTest(command=command):
+                self.hold(BTN_LEFT)
+                self.engine.start_device("Test Mouse", self.preset("Test Mouse"))
+                self.engine.handle_command(command)
+                self.hold()
+                self.engine.pump(0)
+                self.assertEqual((self.engine.injectors, self.engine.waiting), ({}, {}))
+
+    def test_a_broken_preset_leaves_the_running_one_alone(self):
+        self.engine.start_device("Test Mouse", self.preset("Test Mouse"))
+        running = self.engine.injectors["Test Mouse"]
+        bad = self.tmp / "bad.json"
+        bad.write_text("[{")
+        res = self.engine.handle_command({"cmd": "start", "device": "Test Mouse", "preset_file": str(bad)})
+        self.assertFalse(res["ok"])
+        self.assertIs(self.engine.injectors["Test Mouse"], running)
+        self.assertTrue(running.grabbed[0].grabbed)
+
+    def test_device_vanishing_while_waiting_is_logged_and_dropped(self):
+        self.hold(BTN_LEFT)
+        self.engine.start_device("Test Mouse", self.preset("Test Mouse"))
+
+        def gone():
+            raise OSError("No such device")
+
+        self.engine.waiting["Test Mouse"].probes[0].active_keys = gone
+        self.engine.pump(0)
+        self.assertEqual(self.engine.waiting, {})
+        self.assertTrue(any("could not switch" in m for m in self.logs))
+
+    def test_client_knows_a_preset_is_waiting(self):
+        control = engine.BuiltinControl(self.paths, self.engine.sock_path, spawn=lambda: None)
+        control._send = lambda msg, timeout=10.0: self.engine.handle_command(msg)
+        self.hold(BTN_LEFT)
+        self.assertEqual(control.start("Test Mouse", "Default")[0], 0)
+        self.assertEqual(control.waiting, {"Test Mouse"})
+        control.refresh_running()
+        self.assertEqual((control.running, control.waiting), ({"Test Mouse": "Default"}, {"Test Mouse"}))
+        self.hold()
+        self.engine.pump(0)
+        control.refresh_running()
+        self.assertEqual((control.running, control.waiting), ({"Test Mouse": "Default"}, set()))
+
     def test_restart_replaces_and_stop_ungrabs(self):
         self.engine.start_device("Test Mouse", self.preset("Test Mouse"))
         first = DEVICES["/dev/input/event2"]["instance"]
@@ -343,6 +415,15 @@ class EngineTests(unittest.TestCase):
         res = self.engine.start_device("Test Mouse", str(self.store.file("Test Mouse", "Empty")))
         self.assertIn("left untouched", res["msg"])
         self.assertEqual(self.engine.injectors, {})
+
+    def test_every_loop_the_dialog_builds_is_accepted(self):
+        for out in ("KEY_C", "BTN_LEFT", "a", "Control_L + a", "hold_keys(KEY_LEFTCTRL, KEY_C)", "key(KEY_A).wait(5)",
+                    "disable"):
+            for mode in ("", "hold", "toggle"):
+                for delay in (0, 3500):
+                    text = core.wrap_loop(out, mode, delay)
+                    self.assertIsNone(engine.BuiltinControl.check_output(text), text)
+        self.assertIn("expected", engine.BuiltinControl.check_output("toggle(KEY_C.wait(3500))"))
 
     def test_unexpected_startup_error_becomes_a_clean_message(self):
         self.rig.fail_clone = True

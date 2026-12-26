@@ -67,6 +67,16 @@ class Paths:
         return cls(rem, cfg / APP_ID, data / APP_ID)
 
 
+def device_to_open(remembered: str, connected: list[str], running: dict, has_presets: Callable) -> str:
+    if remembered and has_presets(remembered):
+        return remembered
+    candidates = [name for name in connected if has_presets(name)]
+    for name in candidates:
+        if running.get(name):
+            return name
+    return candidates[0] if candidates else remembered
+
+
 _FALLBACK_NAMES = {
     1: "KEY_ESC", 14: "KEY_BACKSPACE", 15: "KEY_TAB", 28: "KEY_ENTER",
     29: "KEY_LEFTCTRL", 42: "KEY_LEFTSHIFT", 54: "KEY_RIGHTSHIFT", 56: "KEY_LEFTALT",
@@ -125,6 +135,31 @@ def all_key_names() -> list[str]:
         return sorted(_FALLBACK_CODES)
 
 
+_KEY_LABELS = {
+    "BTN_LEFT": "Left click", "BTN_RIGHT": "Right click", "BTN_MIDDLE": "Middle click",
+    "BTN_SIDE": "Side button", "BTN_EXTRA": "Extra button", "BTN_FORWARD": "Forward", "BTN_BACK": "Back",
+    "KEY_LEFTCTRL": "Left Ctrl", "KEY_RIGHTCTRL": "Right Ctrl", "KEY_LEFTSHIFT": "Left Shift",
+    "KEY_RIGHTSHIFT": "Right Shift", "KEY_LEFTALT": "Left Alt", "KEY_RIGHTALT": "Right Alt",
+    "KEY_LEFTMETA": "Left Super", "KEY_RIGHTMETA": "Right Super", "KEY_ESC": "Esc",
+    "KEY_PAGEUP": "Page Up", "KEY_PAGEDOWN": "Page Down", "KEY_CAPSLOCK": "Caps Lock",
+}
+
+
+def key_label(name: str) -> str:
+    if name in _KEY_LABELS:
+        return _KEY_LABELS[name]
+    bare = name[4:] if name.startswith(("KEY_", "BTN_")) else name
+    words = bare.replace("_", " ")
+    return words if len(words) <= 3 else words.title()
+
+
+def cap_names(text: str) -> Optional[list]:
+    flat = "".join(text.split())
+    hotkey = re.fullmatch(r"hold_keys\(([^()]*)\)", flat)
+    names = hotkey.group(1).split(",") if hotkey else flat.split("+")
+    return names if all(re.fullmatch(r"(KEY|BTN)_[A-Z0-9_]+", n) for n in names) else None
+
+
 class PresetError(Exception):
     pass
 
@@ -149,14 +184,32 @@ class PresetStore:
     def file(self, device: str, preset: str) -> Path:
         return self.paths.presets_dir / device / f"{preset}.json"
 
+    def has_mappings(self, device: str) -> bool:
+        for preset in self.presets(device):
+            try:
+                if self.load(device, preset):
+                    return True
+            except PresetError:
+                return True
+        return False
+
     def exists(self, device: str, preset: str) -> bool:
         return self.file(device, preset).is_file()
 
     def load(self, device: str, preset: str) -> list[dict]:
-        path = self.file(device, preset)
-        if not path.is_file():
-            raise PresetError(f"{preset}: no such preset for {device}")
-        text = path.read_text(encoding="utf-8").strip()
+        try:
+            return self._read(self.file(device, preset))
+        except FileNotFoundError as exc:
+            raise PresetError(f"{preset}: no such preset for {device}") from exc
+        except OSError as exc:
+            raise PresetError(f"{preset}.json: can't be read ({exc.strerror or exc})") from exc
+
+    @staticmethod
+    def _read(path: Path) -> list[dict]:
+        try:
+            text = path.read_text(encoding="utf-8").strip()
+        except UnicodeDecodeError as exc:
+            raise PresetError(f"{path.name}: not a UTF-8 text file") from exc
         if not text:
             return []
         try:
@@ -165,7 +218,27 @@ class PresetStore:
             raise PresetError(f"{path.name}: invalid JSON ({exc})") from exc
         if not isinstance(data, list):
             raise PresetError(f"{path.name}: not an input-remapper 2.x preset (expected a list)")
+        for number, mapping in enumerate(data, 1):
+            inputs = mapping.get("input_combination", []) if isinstance(mapping, dict) else None
+            if not isinstance(inputs, list) or not all(isinstance(i, dict) for i in inputs):
+                raise PresetError(f"{path.name}: entry {number} is not a mapping")
         return data
+
+    def newest_backup(self, device: str, preset: str) -> Optional[tuple]:
+        folder = self.paths.backups_dir / device
+        prefix = f"{preset}.json."
+        try:
+            files = sorted((p for p in folder.iterdir() if p.name.startswith(prefix)), reverse=True)
+        except OSError:
+            return None
+        for path in files:
+            try:
+                mappings = self._read(path)
+            except (PresetError, OSError):
+                continue
+            if mappings:
+                return path, mappings
+        return None
 
     def save(self, device: str, preset: str, mappings: list[dict]) -> None:
         path = self.file(device, preset)
@@ -190,13 +263,21 @@ class PresetStore:
             raise PresetError(f"“{preset}” not found")
         dest = self.paths.trash_dir / device
         dest.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src), str(dest / f"{preset}.json.{time.strftime('%Y%m%d-%H%M%S')}"))
+        shutil.move(str(src), str(self._stamped(dest, preset)))
+
+    @staticmethod
+    def _stamped(folder: Path, preset: str) -> Path:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        path, number = folder / f"{preset}.json.{stamp}", 1
+        while path.exists():
+            path = folder / f"{preset}.json.{stamp}-{number:02d}"
+            number += 1
+        return path
 
     def _backup(self, device: str, preset: str, path: Path, keep: int = 20) -> None:
         dest = self.paths.backups_dir / device
         dest.mkdir(parents=True, exist_ok=True)
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        shutil.copy2(path, dest / f"{preset}.json.{stamp}")
+        shutil.copy2(path, self._stamped(dest, preset))
         old = sorted(dest.glob(f"{preset}.json.*"))
         for extra in old[:-keep]:
             extra.unlink(missing_ok=True)
@@ -361,10 +442,27 @@ def events_to_steps(events: list[tuple[float, str, int]], tap_ms: int = 150,
     return steps
 
 
+def as_macro(output: str) -> str:
+    flat = "".join(output.split())
+    hotkey = re.fullmatch(r"hold_keys\(([^()]*)\)", flat)
+    if hotkey:
+        names = hotkey.group(1).split(",")
+    elif "(" not in flat:
+        names = flat.split("+")
+    else:
+        return output
+    names = [n for n in names if n]
+    if not names:
+        return output
+    held, last = names[:-1], names[-1]
+    return ".".join([f"key_down({n})" for n in held] + [f"key({last})"] + [f"key_up({n})" for n in reversed(held)])
+
+
 def wrap_loop(inner: str, mode: str, delay_ms: int = 0) -> str:
     inner = inner.strip()
-    if mode not in ("hold", "toggle") or not inner:
+    if mode not in ("hold", "toggle") or not inner or inner == "disable":
         return inner
+    inner = as_macro(inner)
     if delay_ms > 0:
         inner = f"{inner}.wait({int(delay_ms)})"
     return f"{mode}({inner})"
@@ -400,18 +498,54 @@ class LibraryError(Exception):
     pass
 
 
+class MacroExists(LibraryError):
+    pass
+
+
 class MacroLibrary:
 
     def __init__(self, paths: Paths):
         self.path = paths.config_dir / "macros.json"
 
-    def all(self) -> list:
+    def _load(self) -> list:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            items = data.get("macros", []) if isinstance(data, dict) else []
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return []
-        return [m for m in items if isinstance(m, dict) and m.get("name") and m.get("output")]
+        except OSError as exc:
+            raise LibraryError(self._damaged(exc.strerror or str(exc))) from exc
+        except ValueError as exc:
+            raise LibraryError(self._damaged("it is not valid JSON")) from exc
+        items = data.get("macros", []) if isinstance(data, dict) else None
+        if not isinstance(items, list) or not all(self._usable(m) for m in items):
+            raise LibraryError(self._damaged("it is not a macro library, or an entry in it is broken"))
+        return items
+
+    @staticmethod
+    def _usable(item) -> bool:
+        return isinstance(item, dict) and all(isinstance(item.get(k), str) and item[k] for k in ("name", "output"))
+
+    def _damaged(self, reason: str) -> str:
+        return (f"The macro library can't be read: {reason}.\n\nIt was left as it is, and nothing is saved to it "
+                f"until this is fixed. Repair the file, or rename it to start a new library:\n{self.path}")
+
+    def problem(self) -> str:
+        try:
+            self._load()
+        except LibraryError as exc:
+            return str(exc)
+        return ""
+
+    def all(self) -> list:
+        try:
+            return self._load()
+        except LibraryError:
+            pass
+        try:
+            items = json.loads(self.path.read_text(encoding="utf-8")).get("macros", [])
+            return [m for m in items if self._usable(m)]
+        except (OSError, ValueError, AttributeError, TypeError):
+            return []
 
     def names(self) -> list:
         return [m["name"] for m in self.all()]
@@ -433,10 +567,10 @@ class MacroLibrary:
         name, output = name.strip(), output.strip()
         if not name or not output:
             raise LibraryError("a macro needs a name and some content")
-        items = self.all()
+        items = self._load()
         existing = next((m for m in items if m["name"].lower() == name.lower()), None)
         if existing and not overwrite:
-            raise LibraryError(f"“{existing['name']}” already exists")
+            raise MacroExists(f"“{existing['name']}” already exists")
         if existing:
             existing["output"] = output
         else:
@@ -446,7 +580,7 @@ class MacroLibrary:
 
     def rename(self, old: str, new: str) -> None:
         new = new.strip()
-        items = self.all()
+        items = self._load()
         item = next((m for m in items if m["name"] == old), None)
         if not item or not new:
             raise LibraryError("nothing to rename")
@@ -456,7 +590,7 @@ class MacroLibrary:
         self._write(items)
 
     def delete(self, name: str) -> None:
-        self._write([m for m in self.all() if m["name"] != name])
+        self._write([m for m in self._load() if m["name"] != name])
 
 
 def origin_hash(capabilities: dict, name: str) -> str:
@@ -538,11 +672,19 @@ def dump_rules(rules: list[Rule]) -> str:
         for r in rules)
 
 
+class RulesError(Exception):
+    pass
+
+
 def load_rules(path: Path) -> list[Rule]:
     try:
         return parse_rules(Path(path).read_text(encoding="utf-8"))
-    except OSError:
+    except FileNotFoundError:
         return []
+    except OSError as exc:
+        raise RulesError(f"The rules file can't be read ({exc.strerror or exc}):\n{path}") from exc
+    except UnicodeDecodeError as exc:
+        raise RulesError(f"The rules file is not a UTF-8 text file:\n{path}") from exc
 
 
 def save_rules(path: Path, rules: list[Rule]) -> None:
@@ -722,7 +864,9 @@ class Switcher:
                 self.applied[device] = preset
                 self._failed.pop((device, preset), None)
                 skipped = [w for w in getattr(self.control, "last_warnings", []) if "skipped" in w]
+                waiting = device in getattr(self.control, "waiting", ())
                 self.log(f"[switch] {device} → {preset}"
+                         + ("  (starts once all keys on the device are released)" if waiting else "")
                          + (f"  ({len(skipped)} mapping(s) skipped, see Logs → Engine log)" if skipped else ""))
                 if self.notify:
                     self.notify(f"{device}: {preset}")
@@ -822,19 +966,49 @@ DEFAULT_SETTINGS = {"backend": "auto", "interval": 3.0, "notify": False, "apply_
                     "window_rules": True, "lights": {}, "lights_on_start": False}
 
 
-def load_settings(paths: Paths) -> dict:
+def _read_settings(paths: Paths) -> tuple:
     data = dict(DEFAULT_SETTINGS)
     try:
-        data.update(json.loads(paths.settings_file.read_text()))
-    except (OSError, ValueError):
-        pass
-    return data
+        stored = json.loads(paths.settings_file.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return data, ""
+    except OSError as exc:
+        return data, f"it can't be read ({exc.strerror or exc})"
+    except ValueError:
+        return data, "it is not valid JSON"
+    if not isinstance(stored, dict):
+        return data, "it does not contain settings"
+    wrong = []
+    for key, value in stored.items():
+        default = DEFAULT_SETTINGS.get(key)
+        if default is None:
+            data[key] = value
+        elif isinstance(default, float) and type(value) in (int, float):
+            data[key] = min(max(float(value), 1.0), 60.0)
+        elif type(value) is type(default):
+            data[key] = value
+        else:
+            wrong.append(key)
+    return data, f"unusable value for {', '.join(wrong)}" if wrong else ""
+
+
+def load_settings(paths: Paths) -> dict:
+    return _read_settings(paths)[0]
+
+
+def settings_problem(paths: Paths) -> str:
+    return _read_settings(paths)[1]
 
 
 def save_settings(paths: Paths, settings: dict) -> None:
     try:
         paths.config_dir.mkdir(parents=True, exist_ok=True)
-        paths.settings_file.write_text(json.dumps(settings, indent=2))
+        if _read_settings(paths)[1]:
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            shutil.copy2(paths.settings_file, paths.settings_file.with_name(f"settings.json.damaged-{stamp}"))
+        tmp = paths.settings_file.with_name(".settings.json.tmp")
+        tmp.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+        os.replace(tmp, paths.settings_file)
     except OSError:
         pass
 

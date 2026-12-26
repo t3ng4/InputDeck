@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- application icon, 32 px and up: a key on top of a second one (the "deck"), with swap arrows -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3d444b"/><stop offset="1" stop-color="#1f2327"/>
+    </linearGradient>
+    <linearGradient id="face" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffdb5c"/><stop offset="1" stop-color="#ffbb0f"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#tile)"/>
+  <rect x="124" y="70" width="264" height="230" rx="52" fill="#7d8a96"/>
+  <rect x="80" y="134" width="352" height="312" rx="72" fill="#000000" opacity="0.35" transform="translate(0 14)"/>
+  <rect x="80" y="134" width="352" height="312" rx="72" fill="#c67a00"/>
+  <rect x="106" y="148" width="300" height="252" rx="54" fill="url(#face)"/>
+  <g fill="none" stroke="#1f2327" stroke-width="32" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M176 233 H330 M292 195 L330 233 L292 271"/>
+    <path d="M336 317 H182 M220 279 L182 317 L220 355"/>
+  </g>
+</svg>

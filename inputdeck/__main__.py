@@ -22,7 +22,11 @@ def run_daemon(paths: core.Paths, rules_file: Path) -> int:
         except OSError:
             return cache["rules"]
         if mtime != cache["mtime"]:
-            cache["mtime"], cache["rules"] = mtime, core.load_rules(rules_file)
+            cache["mtime"] = mtime
+            try:
+                cache["rules"] = core.load_rules(rules_file)
+            except core.RulesError as exc:
+                log(f"[error] {exc} - keeping the {len(cache['rules'])} rule(s) loaded before")
         return cache["rules"]
 
     def log(msg: str) -> None:

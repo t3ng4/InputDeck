@@ -379,6 +379,14 @@ class MacroRun(threading.Thread):
 
 
 @dataclass
+class Waiting:
+    preset_file: str
+    mappings: list
+    paths: list
+    probes: list
+
+
+@dataclass
 class Mapping:
     combo: list
     plan: Plan
@@ -561,6 +569,7 @@ class Engine:
         self.idle_exit, self.settle = idle_exit, settle
         self.sel = selectors.DefaultSelector()
         self.injectors: dict = {}
+        self.waiting: dict = {}
         self.phys_all: set = set()
         self.quit = False
         self._server: Optional[socket.socket] = None
@@ -568,7 +577,7 @@ class Engine:
         self._last_request = time.monotonic()
 
     def start_device(self, name: str, preset_file: str) -> dict:
-        self.stop_device(name)
+        self._cancel_waiting(name)
         groups, _denied = self.finder()
         group = next((g for g in groups if g.name == name), None)
         if group is None:
@@ -584,6 +593,7 @@ class Engine:
         for w in warnings:
             self.log(f"[warn] {name}: {w}")
         if not mappings:
+            self.stop_device(name)
             return {"ok": True, "msg": "no supported mappings in this preset; device left untouched",
                     "warnings": warnings}
         wanted = {c for m in mappings for c in m.combo}
@@ -602,6 +612,57 @@ class Engine:
             raise EngineError(f"cannot open the device: {exc.strerror or exc}")
         if not nodes:
             raise EngineError("none of the mapped keys exist on this device")
+        paths = [dev.path for dev in nodes]
+        try:
+            held = self._held_keys(nodes)
+        except OSError as exc:
+            self._close(nodes)
+            raise EngineError(f"cannot read the device: {exc.strerror or exc}")
+        if held:
+            self.waiting[name] = Waiting(preset_file, mappings, paths, nodes)
+            self.log(f"[wait] {name}: {', '.join(held)} held down, switching once released")
+            return {"ok": True, "msg": "waiting until all keys on the device are released",
+                    "warnings": warnings, "waiting": True}
+        self._activate(name, preset_file, mappings, nodes)
+        return {"ok": True, "msg": f"{len(mappings)} mapping(s) active", "warnings": warnings}
+
+    @staticmethod
+    def _held_keys(nodes: list) -> list:
+        return sorted({core.code_name(code) for dev in nodes for code in dev.active_keys()})
+
+    @staticmethod
+    def _close(nodes: list) -> None:
+        for dev in nodes:
+            try:
+                dev.close()
+            except OSError:
+                pass
+
+    def _cancel_waiting(self, name: str) -> None:
+        pending = self.waiting.pop(name, None)
+        if pending:
+            self._close(pending.probes)
+
+    def _start_waiting(self) -> None:
+        for name, pending in list(self.waiting.items()):
+            try:
+                if self._held_keys(pending.probes):
+                    continue
+                self._cancel_waiting(name)
+                nodes = []
+                try:
+                    for path in pending.paths:
+                        nodes.append(self.opener(path))
+                except OSError:
+                    self._close(nodes)
+                    raise
+                self._activate(name, pending.preset_file, pending.mappings, nodes)
+            except (OSError, EngineError) as exc:
+                self._cancel_waiting(name)
+                self.log(f"[error] {name}: could not switch preset: {exc}")
+
+    def _activate(self, name: str, preset_file: str, mappings: list, nodes: list) -> None:
+        self.stop_device(name)
         inj = Injector(name, nodes, mappings, self.make_uinput, self.make_clone, self.log, self.settle)
         inj.preset_file = preset_file
         try:
@@ -616,7 +677,6 @@ class Engine:
             self.sel.register(node, selectors.EVENT_READ, inj)
         self.injectors[name] = inj
         self.log(f"[start] {name}: {len(mappings)} mapping(s) on {len(nodes)} node(s)")
-        return {"ok": True, "msg": f"{len(mappings)} mapping(s) active", "warnings": warnings}
 
     def stop_device(self, name: str) -> None:
         inj = self.injectors.pop(name, None)
@@ -631,6 +691,8 @@ class Engine:
         self.log(f"[stop] {name}")
 
     def stop_all(self) -> None:
+        for name in list(self.waiting):
+            self._cancel_waiting(name)
         for name in list(self.injectors):
             self.stop_device(name)
 
@@ -642,13 +704,15 @@ class Engine:
             if cmd == "start":
                 return self.start_device(str(msg["device"]), str(msg["preset_file"]))
             if cmd == "stop":
+                self._cancel_waiting(str(msg["device"]))
                 self.stop_device(str(msg["device"]))
                 return {"ok": True, "msg": ""}
             if cmd == "stop-all":
                 self.stop_all()
                 return {"ok": True, "msg": ""}
             if cmd == "status":
-                return {"ok": True, "msg": "", "running": {n: i.preset_file for n, i in self.injectors.items()}}
+                return {"ok": True, "msg": "", "running": {n: i.preset_file for n, i in self.injectors.items()},
+                        "waiting": {n: w.preset_file for n, w in self.waiting.items()}}
             if cmd == "quit":
                 self.quit = True
                 return {"ok": True, "msg": "bye"}
@@ -697,8 +761,9 @@ class Engine:
                 self._accept()
             else:
                 self._read_node(key.fileobj, key.data)
+        self._start_waiting()
         now = time.monotonic()
-        if self.injectors:
+        if self.injectors or self.waiting:
             self._idle_since = None
         elif self._idle_since is None:
             self._idle_since = now
@@ -818,6 +883,7 @@ class BuiltinControl:
         self.sock = Path(sock_path) if sock_path else socket_path()
         self._spawn = spawn or self._spawn_engine
         self.running: dict = {}
+        self.waiting: set = set()
         self.last_warnings: list = []
 
     def _spawn_engine(self) -> None:
@@ -869,6 +935,8 @@ class BuiltinControl:
         except OSError as exc:
             return 1, str(exc)
         self.last_warnings = list(resp.get("warnings") or [])
+        if msg.get("cmd") == "start" and resp.get("ok"):
+            (self.waiting.add if resp.get("waiting") else self.waiting.discard)(msg["device"])
         text = resp.get("msg", "")
         if self.last_warnings:
             text += ("\n" if text else "") + "\n".join(self.last_warnings)
@@ -876,6 +944,14 @@ class BuiltinControl:
 
     def available(self) -> bool:
         return evdev is not None and uinput_writable()
+
+    @staticmethod
+    def check_output(text: str) -> Optional[str]:
+        try:
+            plan_output(text)
+        except MacroError as exc:
+            return str(exc)
+        return None
 
     def hello(self) -> bool:
         return self._call({"cmd": "hello"})[0] == 0
@@ -888,6 +964,7 @@ class BuiltinControl:
         return res
 
     def stop(self, device: str) -> tuple:
+        self.waiting.discard(device)
         res = self._call({"cmd": "stop", "device": device}, spawn=False) if self._reachable() else (0, "")
         self.running.pop(device, None)
         return res
@@ -895,6 +972,7 @@ class BuiltinControl:
     def stop_all(self) -> tuple:
         res = self._call({"cmd": "stop-all"}, spawn=False) if self._reachable() else (0, "")
         self.running.clear()
+        self.waiting.clear()
         return res
 
     def autoload(self) -> tuple:
@@ -904,9 +982,11 @@ class BuiltinControl:
         try:
             resp = self._send({"cmd": "status"}, timeout=1.0)
         except (OSError, ValueError):
-            self.running = {}
+            self.running, self.waiting = {}, set()
             return
-        self.running = {name: Path(f).stem for name, f in (resp.get("running") or {}).items()}
+        waiting = resp.get("waiting") or {}
+        self.waiting = set(waiting)
+        self.running = {name: Path(f).stem for name, f in {**(resp.get("running") or {}), **waiting}.items()}
 
     def _reachable(self) -> bool:
         try:

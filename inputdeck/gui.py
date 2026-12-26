@@ -21,7 +21,7 @@ from PyQt6.QtWidgets import (
     QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
-from . import __author__, __author_url__, __url__, __version__, backends, core, icons, lights, recorder, recovery, windows
+from . import __author__, __author_url__, __url__, __version__, backends, core, icons, lights, recorder, recovery, theme, windows
 
 ROLE = Qt.ItemDataRole.UserRole
 MOUSE_BUTTON_CHOICES = [("Left click", "BTN_LEFT"), ("Right click", "BTN_RIGHT"),
@@ -39,6 +39,11 @@ def button(text: str, icon: str = "") -> QPushButton:
     b = QPushButton(text)
     if icon:
         b.setIcon(icons.qt_icon(icon))
+    return b
+
+
+def primary(b: QPushButton) -> QPushButton:
+    b.setObjectName("primary")
     return b
 
 
@@ -97,9 +102,14 @@ class State(QObject):
         self.paths = paths
         self.store = core.PresetStore(paths)
         self.settings = core.load_settings(paths)
+        self.settings_problem = core.settings_problem(paths)
         self.control = control or backends.make_control(self.settings, paths)
         self.rules_file = rules_file
-        self.rules = core.load_rules(rules_file)
+        self.rules_error = ""
+        try:
+            self.rules = core.load_rules(rules_file)
+        except core.RulesError as exc:
+            self.rules, self.rules_error = [], str(exc)
         self.library = core.MacroLibrary(paths)
         self.devices: list = []
         self.denied = 0
@@ -121,6 +131,9 @@ class State(QObject):
     def refresh_devices(self) -> None:
         self.devices, self.denied = recorder.list_input_devices()
 
+    def no_macros_text(self) -> str:
+        return "(the macro library can't be read)" if self.library.problem() else "(nothing saved yet)"
+
     def device_names(self) -> list:
         return sorted({d.name for d in self.devices} | set(self.store.devices()), key=str.lower)
 
@@ -128,6 +141,8 @@ class State(QObject):
         return next((d for d in self.devices if d.name == name), None)
 
     def save_rules(self) -> None:
+        if self.rules_error:
+            raise core.RulesError(self.rules_error)
         core.save_rules(self.rules_file, self.rules)
 
     def apply_default_settings(self) -> None:
@@ -529,7 +544,6 @@ class MappingDialog(QDialog):
         lay.addWidget(QLabel("<b>1. Input</b> — the key, button or combination on this device"))
         row = QHBoxLayout()
         self.input_label = QLabel()
-        self.input_label.setFont(mono_font())
         self.rec_in = button("Record…", "record")
         self.rec_in.clicked.connect(self._record_input)
         clear = button("Clear", "remove")
@@ -636,7 +650,7 @@ class MappingDialog(QDialog):
         menu = QMenu(self.lib_btn)
         names = self.state.library.names()
         fill_menu(menu, [(n, lambda n=n: self._insert_saved(n)) for n in names]
-                  or [("(nothing saved yet)", None)])
+                  or [(self.state.no_macros_text(), None)])
         self.lib_btn.setMenu(menu)
 
     def _insert_saved(self, name: str) -> None:
@@ -661,7 +675,7 @@ class MappingDialog(QDialog):
         try:
             try:
                 saved = self.state.library.save(name, out)
-            except core.LibraryError:
+            except core.MacroExists:
                 if not ask(self, f"“{name.strip()}” already exists. Replace it?", default_no=True):
                     return
                 saved = self.state.library.save(name, out, overwrite=True)
@@ -673,7 +687,8 @@ class MappingDialog(QDialog):
 
     def _show_input(self) -> None:
         names = [core.code_name(c) for t, c, _h in self.inputs if t == core.EV_KEY]
-        self.input_label.setText(" + ".join(names) if names else "— not set —")
+        self.input_label.setText(" + ".join(core.key_label(n) for n in names) if names else "— not set —")
+        self.input_label.setToolTip(" + ".join(names))
 
     def _update_hint(self, *_args) -> None:
         self.loop_delay.setEnabled(self.loop.currentIndex() > 0)
@@ -759,6 +774,11 @@ class MappingDialog(QDialog):
         if problem:
             warn(self, f"The output looks wrong: {problem}.")
             return
+        check = getattr(self.state.control, "check_output", None)
+        problem = check(self._full_output()) if check else None
+        if problem and not ask(self, f"The built-in engine can't use this output and would skip it:\n\n{problem}"
+                                     "\n\nSave it anyway?", default_no=True):
+            return
         if (len(self.inputs) == 1 and self.inputs[0][:2] == (core.EV_KEY, core.BTN_LEFT_CODE)
                 and "BTN_LEFT" not in text):
             if not ask(self, "This swallows your left mouse button without producing a left click anywhere.\n"
@@ -821,7 +841,7 @@ class LibraryDialog(QDialog):
             item = QListWidgetItem(n)
             item.setData(ROLE, n)
             self.list.addItem(item)
-        self.preview.setPlainText("")
+        self.preview.setPlainText(self.state.library.problem())
 
     def selected(self) -> str:
         item = self.list.currentItem()
@@ -853,13 +873,19 @@ class LibraryDialog(QDialog):
         accepted = bool(dlg.exec())
         self.state.end_edit("", "", False)
         if accepted and dlg.result_text.strip():
-            self.state.library.save(name, core.wrap_loop(dlg.result_text, mode, delay), overwrite=True)
+            try:
+                self.state.library.save(name, core.wrap_loop(dlg.result_text, mode, delay), overwrite=True)
+            except (core.LibraryError, OSError) as exc:
+                warn(self, str(exc))
             self.reload()
 
     def delete(self) -> None:
         name = self.selected()
         if name and ask(self, f"Delete “{name}” from the library?", default_no=True):
-            self.state.library.delete(name)
+            try:
+                self.state.library.delete(name)
+            except (core.LibraryError, OSError) as exc:
+                warn(self, str(exc))
             self.reload()
 
 
@@ -950,6 +976,7 @@ class MappingsTab(QWidget):
         super().__init__()
         self.state, self.window = state, window
         self.mappings: list = []
+        self.load_error = ""
         self._loading = False
         split = QSplitter(Qt.Orientation.Horizontal)
         outer = QHBoxLayout(self)
@@ -957,8 +984,10 @@ class MappingsTab(QWidget):
 
         left = QWidget()
         ll = QVBoxLayout(left)
-        ll.addWidget(QLabel("<b>Devices</b>"))
         self.devices = QListWidget()
+        self.devices.setWordWrap(True)
+        self.devices.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.devices.setMinimumWidth(260)
         ll.addWidget(self.devices, 1)
         refresh = button("Refresh", "refresh")
         refresh.clicked.connect(self.refresh_devices)
@@ -971,15 +1000,21 @@ class MappingsTab(QWidget):
         self.active_label = QLabel()
         self.active_label.setTextFormat(Qt.TextFormat.RichText)
         self.active_label.setWordWrap(True)
+        self.active_label.setObjectName("status")
         self.show_active = button("Show active preset", "active")
         self.show_active.clicked.connect(self._show_active_clicked)
         banner.addWidget(self.active_label, 1)
         banner.addWidget(self.show_active)
+        self.restore = button("Restore backup…", "refresh")
+        self.restore.clicked.connect(self.restore_backup)
+        self.restore.setVisible(False)
+        banner.addWidget(self.restore)
         rl.addLayout(banner)
         row = QHBoxLayout()
         row.addWidget(QLabel("Preset:"))
         self.preset = QComboBox()
         self.preset.setMinimumWidth(180)
+        self.preset.setPlaceholderText("No presets yet")
         row.addWidget(self.preset)
         for text, fn, ico in (("New", self.new_preset, "new"), ("Duplicate", self.duplicate_preset, "duplicate"),
                               ("Delete", self.delete_preset, "delete")):
@@ -1001,6 +1036,12 @@ class MappingsTab(QWidget):
         self.table.itemDoubleClicked.connect(lambda _i: self.edit_mapping())
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._context_menu)
+        self.table.setShowGrid(False)
+        self.table.verticalHeader().setDefaultSectionSize(theme.ROW_HEIGHT)
+        self.table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.caps = theme.keycap_delegate(self.table)
+        self.table.setItemDelegateForColumn(0, self.caps)
+        self.table.setItemDelegateForColumn(1, self.caps)
         rl.addWidget(self.table, 1)
 
         row = QHBoxLayout()
@@ -1010,7 +1051,7 @@ class MappingsTab(QWidget):
             b.clicked.connect(fn)
             row.addWidget(b)
         row.addStretch(1)
-        apply_b = button("Apply preset", "apply")
+        apply_b = primary(button("Apply preset"))
         apply_b.setToolTip("Start remapping this device with the selected preset")
         apply_b.clicked.connect(self.apply_preset)
         stop_b = button("Stop", "stop")
@@ -1034,22 +1075,41 @@ class MappingsTab(QWidget):
 
     def refresh_devices(self) -> None:
         self.state.refresh_devices()
-        keep = self.device() or self.state.settings.get("last_device", "")
-        self._loading = True
+        keep = self.device() or core.device_to_open(
+            self.state.settings.get("last_device", ""), [d.name for d in self.state.devices],
+            self.state.control.running, lambda name: bool(self.state.store.presets(name)))
+        self._fill_device_list(keep)
+        self._device_changed()
+
+    def _fill_device_list(self, keep: str) -> None:
+        was_loading, self._loading = self._loading, True
         self.devices.clear()
         connected = {d.name: d for d in self.state.devices}
-        for name in self.state.device_names():
-            info = connected.get(name)
-            item = QListWidgetItem(self._device_label(name, info))
-            item.setIcon(icons.qt_icon(device_icon(info.kinds) if info else "other"))
-            item.setData(ROLE, name)
-            if not info:
-                item.setForeground(QBrush(QColor('gray')))
-            self.devices.addItem(item)
-            if name == keep:
-                self.devices.setCurrentItem(item)
-        self._loading = False
-        if not self.devices.count():
+        names = self.state.device_names()
+        configured = [n for n in names if self.state.store.has_mappings(n)]
+        others = [n for n in names if n not in configured]
+        first = None
+        for title, group in (("With mappings", configured), ("Available devices", others)):
+            if not group:
+                continue
+            header = QListWidgetItem(title)
+            header.setFlags(Qt.ItemFlag.NoItemFlags)
+            font = self.devices.font()
+            font.setBold(True)
+            header.setFont(font)
+            self.devices.addItem(header)
+            for name in group:
+                info = connected.get(name)
+                item = QListWidgetItem(self._device_label(name, info))
+                item.setIcon(icons.qt_icon(device_icon(info.kinds) if info else "other"))
+                item.setData(ROLE, name)
+                if not info:
+                    item.setForeground(QBrush(QColor('gray')))
+                self.devices.addItem(item)
+                first = first or item
+                if name == keep:
+                    self.devices.setCurrentItem(item)
+        if not names:
             hint = ("No devices found.\n\n" + ("Your user can't read /dev/input — see Options → Setup check."
                                                 if self.state.denied or not recorder.available()
                                                 else "Plug something in, or create a preset in input-remapper."))
@@ -1057,8 +1117,8 @@ class MappingsTab(QWidget):
             item.setFlags(Qt.ItemFlag.NoItemFlags)
             self.devices.addItem(item)
         elif not self.devices.currentItem():
-            self.devices.setCurrentRow(0)
-        self._device_changed()
+            self.devices.setCurrentItem(first)
+        self._loading = was_loading
 
     def _device_changed(self, *_args) -> None:
         if self._loading:
@@ -1081,6 +1141,13 @@ class MappingsTab(QWidget):
 
     def active_preset(self, device: str) -> str:
         return self.state.control.running.get(device, "") if device else ""
+
+    def _active_elsewhere(self) -> str:
+        for i in range(self.devices.count()):
+            name = self.devices.item(i).data(ROLE)
+            if name and name != self.device() and self.active_preset(name):
+                return name
+        return ""
 
     def _device_label(self, name: str, info) -> str:
         active = self.active_preset(name)
@@ -1106,8 +1173,18 @@ class MappingsTab(QWidget):
             self.preset.setItemIcon(i, icons.qt_icon("active") if self.preset.itemText(i) == active else QIcon())
         dot = f'<span style="color:{GREEN}">●</span>&nbsp;'
         grey = '<span style="color:gray">○</span>&nbsp;'
+        other = self._active_elsewhere() if device and not active else ""
         if not device:
             text = ""
+        elif not active and not self.preset.count():
+            text = f"{grey}This device has no presets yet — press <b>New</b> to create one"
+        elif self.load_error:
+            text = (f"<b>{html.escape(viewed)}</b> can't be read, so it can't be edited or applied here. "
+                    "The file was not changed."
+                    + (" The engine may still run what it loaded before." if active == viewed else ""))
+        elif active and device in getattr(self.state.control, "waiting", ()):
+            text = (f"{grey}<b>{html.escape(active)}</b> starts as soon as all keys and buttons on this device "
+                    "are released")
         elif active and active == viewed:
             text = f"{dot}<b>{html.escape(active)}</b> is <b>active</b> on this device"
         elif active:
@@ -1118,10 +1195,19 @@ class MappingsTab(QWidget):
                     "Press <b>Apply preset</b> to be sure.")
         else:
             text = f"{grey}No preset is active on this device — its keys are not being remapped"
+        if other:
+            text += (f"<br>{dot}<b>{html.escape(self.active_preset(other))}</b> is active on "
+                     f"<b>{html.escape(other.strip())}</b>")
         self.active_label.setText(text)
-        self.show_active.setVisible(bool(active) and active != viewed)
+        self.show_active.setVisible(bool(other) or (bool(active) and active != viewed))
 
     def _show_active_clicked(self) -> None:
+        other = "" if self.active_preset(self.device()) else self._active_elsewhere()
+        if other:
+            for i in range(self.devices.count()):
+                if self.devices.item(i).data(ROLE) == other:
+                    self.devices.setCurrentRow(i)
+            return
         i = self.preset.findText(self.active_preset(self.device()))
         if i >= 0:
             self.preset.setCurrentIndex(i)
@@ -1130,12 +1216,14 @@ class MappingsTab(QWidget):
         if self._loading:
             return
         device, preset = self.device(), self.preset.currentText()
-        self.mappings = []
+        self.mappings, self.load_error = [], ""
         if device and preset:
             try:
                 self.mappings = self.state.store.load(device, preset)
             except core.PresetError as exc:
-                warn(self, str(exc))
+                self.load_error = str(exc)
+                warn(self, self._damaged_text())
+        self.restore.setVisible(bool(self.load_error))
         self._fill_table()
 
     def _fill_table(self) -> None:
@@ -1146,11 +1234,49 @@ class MappingsTab(QWidget):
                 item = QTableWidgetItem(text)
                 if c == 1:
                     item.setFont(mono_font())
+                if c < 2 and core.cap_names(text):
+                    item.setToolTip(text)
+                    item.setFont(self.font())
                 self.table.setItem(r, c, item)
 
+    def _regroup(self) -> None:
+        self._fill_device_list(self.device())
+        self.refresh_active()
+
+    def _damaged_text(self) -> str:
+        return (f"This preset can't be read, so it can't be edited or applied:\n\n{self.load_error}\n\n"
+                "The file was not changed. Use “Restore backup…” or repair it by hand:\n"
+                f"{self.state.store.file(self.device(), self.preset.currentText())}")
+
+    def restore_backup(self) -> None:
+        device, preset = self.device(), self.preset.currentText()
+        if not (device and preset and self.load_error):
+            return
+        found = self.state.store.newest_backup(device, preset)
+        if not found:
+            warn(self, f"There is no usable backup of “{preset}” in\n{self.state.paths.backups_dir / device}")
+            return
+        path, mappings = found
+        if not ask(self, f"Replace “{preset}” with this backup ({len(mappings)} mapping(s))?\n\n{path.name}\n\n"
+                         "The damaged file is copied to the backups first. The preset is not applied.",
+                   "Restore backup", default_no=True):
+            return
+        try:
+            self.state.store.save(device, preset, mappings)
+        except OSError as exc:
+            warn(self, f"Could not restore the preset: {exc}")
+            return
+        self._preset_changed()
+        self.refresh_active()
+        self.window.status(f"Restored “{preset}” from {path.name}. Press Apply preset to use it.")
+
     def _save(self) -> bool:
+        if self.load_error:
+            warn(self, self._damaged_text())
+            return False
         try:
             self.state.store.save(self.device(), self.preset.currentText(), self.mappings)
+            self._regroup()
             return True
         except OSError as exc:
             warn(self, f"Could not save the preset: {exc}")
@@ -1192,9 +1318,13 @@ class MappingsTab(QWidget):
                 self.state.store.delete(device, preset)
             except (core.PresetError, OSError) as exc:
                 warn(self, str(exc))
+            self._regroup()
             self._device_changed()
 
     def _ensure_preset(self) -> bool:
+        if self.load_error:
+            warn(self, self._damaged_text())
+            return False
         if self.preset.currentText():
             return True
         if not self.device():
@@ -1268,13 +1398,13 @@ class MappingsTab(QWidget):
         if row is None or not (0 <= row < len(self.mappings)):
             return [("Add mapping…", self.add_mapping),
                     ("Add mapping with a saved macro",
-                     [(n, lambda n=n: self.add_with_macro(n)) for n in names] or [("(nothing saved yet)", None)])]
+                     [(n, lambda n=n: self.add_with_macro(n)) for n in names] or [(self.state.no_macros_text(), None)])]
         return [
             ("Edit…", lambda: self.edit_row(row)),
             ("Change input… (keep the output)", lambda: self.edit_row(row, record_input_first=True)),
             ("sep",),
             ("Assign a saved macro",
-             [(n, lambda n=n: self.assign_macro(row, n)) for n in names] or [("(nothing saved yet)", None)]),
+             [(n, lambda n=n: self.assign_macro(row, n)) for n in names] or [(self.state.no_macros_text(), None)]),
             ("Save this output to the macro library…", lambda: self.save_output_to_library(row)),
             ("sep",),
             ("Remove", lambda: self.remove_row(row)),
@@ -1320,7 +1450,7 @@ class MappingsTab(QWidget):
         try:
             try:
                 saved = self.state.library.save(name, out)
-            except core.LibraryError:
+            except core.MacroExists:
                 if not ask(self, f"“{name.strip()}” already exists. Replace it?", default_no=True):
                     return
                 saved = self.state.library.save(name, out, overwrite=True)
@@ -1333,6 +1463,9 @@ class MappingsTab(QWidget):
         device, preset = self.device(), self.preset.currentText()
         if not (device and preset):
             return
+        if self.load_error:
+            warn(self, self._damaged_text())
+            return
         if core.blocks_left_click(self.mappings) and not ask(
                 self, "This preset swallows your left mouse button without producing a click.\n\nApply anyway?",
                 default_no=True):
@@ -1340,8 +1473,9 @@ class MappingsTab(QWidget):
         code, out = self.state.control.start(device, preset)
         skipped = [w for w in getattr(self.state.control, "last_warnings", []) if "skipped" in w] if code == 0 else []
         if code == 0:
-            self.window.status(f"Applied “{preset}” to {device}."
-                               + (f"  {len(skipped)} mapping(s) skipped." if skipped else ""))
+            done = (f"Release all keys on {device} to apply “{preset}”."
+                    if device in getattr(self.state.control, "waiting", ()) else f"Applied “{preset}” to {device}.")
+            self.window.status(done + (f"  {len(skipped)} mapping(s) skipped." if skipped else ""))
             if skipped:
                 warn(self, "Applied, but these mappings can't be used and were skipped:\n\n  •  "
                            + "\n  •  ".join(skipped) + "\n\n(Details: Logs → Engine log)")
@@ -1406,6 +1540,14 @@ class AutoSwitchTab(QWidget):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         self.table.itemDoubleClicked.connect(lambda _i: self.edit_rule())
+        if state.rules_error:
+            problem = QLabel(state.rules_error + "\nNo rule is active and the file is left as it is. "
+                             "Repair it, then restart InputDeck.")
+            problem.setWordWrap(True)
+            lay.addWidget(problem)
+        self.table.setShowGrid(False)
+        self.table.verticalHeader().setDefaultSectionSize(theme.ROW_HEIGHT)
+        self.table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         lay.addWidget(self.table, 1)
 
         row = QHBoxLayout()
@@ -1413,6 +1555,8 @@ class AutoSwitchTab(QWidget):
                               ("Remove", self.remove_rule, "remove"),
                               ("Move up", lambda: self.move(-1), "up"), ("Move down", lambda: self.move(1), "down")):
             b = button(text, ico)
+            if fn == self.add_rule:
+                b = primary(button(text))
             b.clicked.connect(fn)
             row.addWidget(b)
         row.addStretch(1)
@@ -1430,6 +1574,7 @@ class AutoSwitchTab(QWidget):
         self.active_summary = QLabel()
         self.active_summary.setTextFormat(Qt.TextFormat.RichText)
         self.active_summary.setWordWrap(True)
+        self.active_summary.setObjectName("status")
         lay.addWidget(self.active_summary)
         lay.addWidget(self.log)
         state.log.connect(self.log.appendPlainText)
@@ -1450,6 +1595,10 @@ class AutoSwitchTab(QWidget):
                 self.table.setItem(r, c, item)
 
     def _commit(self, rules: list) -> None:
+        if self.state.rules_error:
+            warn(self, self.state.rules_error + "\n\nThe file was not changed. Repair it (or rename it to start "
+                       "with no rules), then restart InputDeck.")
+            return
         self.state.rules = rules
         try:
             self.state.save_rules()
@@ -1606,7 +1755,7 @@ class HardwareTab(QWidget):
         self.bright.setValue(100)
         row.addWidget(self.bright)
         row.addStretch(1)
-        self.apply_btn = button("Apply", "apply")
+        self.apply_btn = primary(button("Apply"))
         self.apply_btn.clicked.connect(self.apply_now)
         row.addWidget(self.apply_btn)
         self.save_btn = button("Save for this device")
@@ -1882,6 +2031,11 @@ class MainWindow(QMainWindow):
         self.auto_tab.refresh_summary()
 
     def _startup_check(self) -> None:
+        problem, self.state.settings_problem = self.state.settings_problem, ""
+        if problem:
+            warn(self, f"InputDeck's settings file is damaged: {problem}.\n\nDefault values are used where "
+                       "needed. The old file is kept next to it as settings.json.damaged-…:\n"
+                       f"{self.state.paths.config_dir}")
         failed = [w for ok, w, _h in core.setup_report(self.state.control, self.state.paths)
                   if not ok and not w.startswith(core.OPTIONAL)]
         if failed:
@@ -1922,7 +2076,11 @@ class MainWindow(QMainWindow):
                                               "Text files (*.txt);;All files (*)")
         if not path:
             return
-        rules = core.load_rules(Path(path))
+        try:
+            rules = core.load_rules(Path(path))
+        except core.RulesError as exc:
+            warn(self, str(exc))
+            return
         if not rules:
             warn(self, "No rules found in that file (expected lines like  process|device|preset).")
             return
@@ -2035,6 +2193,7 @@ def run(paths: core.Paths, rules_file: Path, start_hidden: bool = False) -> int:
     app.setDesktopFileName("inputdeck")
     app.setWindowIcon(icons.app_icon())
     _install_excepthook()
+    theme.apply_theme(app)
     state = State(paths, rules_file)
     window = MainWindow(state)
     if window.tray:

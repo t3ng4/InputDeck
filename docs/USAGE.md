@@ -6,7 +6,7 @@
   setup check, *Reset to defaults*, *Remapping engine*, quit.
 * **Logs** menu: live engine log, auto-switch & app log, open the log folder.
 * **Help** menu: GitHub page, report a problem, About.
-* **Mappings** tab: devices on the left, the selected preset's mappings on the right. A green dot marks the
+* **Mappings** tab: devices on the left (those **with mappings** first, then the other **available devices**), the selected preset's mappings on the right. A green dot marks the
   preset that is running; the banner above says it in words.
 * **Auto-switch** tab: rules, check interval, tray option, the window-state switch, and the live switching log.
   Rules are stored in `~/.config/inputdeck/rules.txt`.
@@ -112,9 +112,26 @@ Install the optional tools with [INSTALL](INSTALL.md#optional-lighting-and-mouse
 **New**, **Duplicate** and **Delete** (deleted presets go to `~/.local/share/inputdeck/deleted-presets`). Every
 save first copies the previous file to `~/.local/share/inputdeck/backups`.
 
+**Switching while a key is down.** The built-in engine does not take over a device while one of its keys or
+buttons is held, because that key could stay stuck. The previous preset stays active and the new one starts
+as soon as everything is released. **Stop** cancels the wait.
+
 ## When things go wrong
 
-* Built-in engine: <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd> stops it instantly.
+* Built-in engine: <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd> stops it instantly. It must be typed on a
+  keyboard that is being remapped: the engine only reads devices it has taken over, so with just a mouse
+  remapped the chord does nothing. `inputdeck --engine-stop` in a terminal always works.
 * **Options → Reset to defaults** (or `inputdeck --reset`): stops all remapping and the built-in engine and resets
   InputDeck's own settings. Presets, rules, macros and backups are never touched.
 * **Logs** menu for what happened; attach it to bug reports.
+
+### A file InputDeck can't read
+
+A damaged file is reported and left exactly as it is; InputDeck never treats it as empty and saves over it.
+
+* **Preset:** it can't be edited or applied. **Restore backup…** above the table brings back the newest
+  readable backup after asking, and copies the damaged file to the backups first. Then press **Apply preset**.
+* **Macro library** (`~/.config/inputdeck/macros.json`): intact macros can still be used, nothing can be added,
+  renamed or deleted until the file is repaired. Rename the file to start a new library.
+* **Rules** (`~/.config/inputdeck/rules.txt`): no rule is active and the Auto-switch tab says why. Repair the
+  file and restart InputDeck. The background service (`--daemon`) keeps the rules it had loaded and logs the error.
